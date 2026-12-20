@@ -1,16 +1,41 @@
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use url::Url;
 
 const DEFAULT_PIPED_INSTANCES: &[&str] = &[
     "https://pipedapi.kavin.rocks",
     "https://api.piped.private.coffee",
     "https://pipedapi.tokhmi.xyz",
-    "https://pipedapi.moomoo.me",
+    "https://pipedapi.adminforge.de",
 ];
+
+const DEFAULT_INVIDIOUS_INSTANCES: &[&str] = &[
+    "https://invidious.nerdvpn.de",
+    "https://inv.nadeko.net",
+    "https://yewtu.be",
+];
+
+const MOBILE_UA: &str = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
+
+static SHARED_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .connect_timeout(Duration::from_secs(4))
+        .pool_max_idle_per_host(8)
+        .tcp_keepalive(Duration::from_secs(30))
+        .user_agent(MOBILE_UA)
+        .build()
+        .expect("Failed to build shared HTTP client")
+});
+
+static STREAM_CACHE: Lazy<Mutex<HashMap<String, (String, Instant)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Serialize)]
 pub struct StreamValidation {
@@ -89,13 +114,6 @@ struct LrcLibItem {
     plain_lyrics: Option<String>,
 }
 
-fn http_client(timeout_secs: u64) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .user_agent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
-        .build()
-}
-
 pub fn validate_stream_url(raw: &str) -> StreamValidation {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -125,7 +143,7 @@ pub fn validate_stream_url(raw: &str) -> StreamValidation {
     }
 }
 
-// ---------------- HYBRID ONLINE ENGINE (InnerTube primary -> Piped fallback) ----------------
+// ---------------- HYBRID ONLINE ENGINE ----------------
 
 pub async fn search_online_hybrid(query: &str, preferred_base: &str) -> Vec<OnlineTrack> {
     let q = query.trim();
@@ -144,23 +162,39 @@ pub async fn resolve_audio_hybrid(video_id: &str, preferred_base: &str) -> Optio
     if id.is_empty() {
         return None;
     }
-    if let Some(url) = resolve_innertube_audio(id).await {
-        return Some(url);
+
+    // 1. Instant 0ms hit from 2-hour memory cache
+    if let Ok(cache) = STREAM_CACHE.lock() {
+        if let Some((url, ts)) = cache.get(id) {
+            if ts.elapsed() < Duration::from_secs(7200) {
+                return Some(url.clone());
+            }
+        }
     }
-    resolve_piped_audio_with_fallback(id, preferred_base).await
+
+    // 2. Fast parallel InnerTube /player across multiple direct clients
+    let found = if let Some(u) = resolve_innertube_parallel(id).await {
+        Some(u)
+    } else if let Some(u) = resolve_invidious_fallback(id).await {
+        Some(u)
+    } else {
+        resolve_piped_audio_with_fallback(id, preferred_base).await
+    };
+
+    if let Some(ref url) = found {
+        if let Ok(mut cache) = STREAM_CACHE.lock() {
+            cache.insert(id.to_string(), (url.clone(), Instant::now()));
+        }
+    }
+    found
 }
 
 async fn search_innertube_music(query: &str) -> Vec<OnlineTrack> {
-    let client = match http_client(10) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-
     let body = json!({
         "context": {
             "client": {
                 "clientName": "WEB_REMIX",
-                "clientVersion": "1.20241120.01.00",
+                "clientVersion": "1.20250101.01.00",
                 "hl": "id",
                 "gl": "ID"
             }
@@ -169,7 +203,7 @@ async fn search_innertube_music(query: &str) -> Vec<OnlineTrack> {
         "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D"
     });
 
-    let resp = match client
+    let resp = match SHARED_CLIENT
         .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
         .header("Origin", "https://music.youtube.com")
         .header("Referer", "https://music.youtube.com/")
@@ -304,52 +338,79 @@ fn parse_duration_text(txt: &str) -> Option<u64> {
     }
 }
 
-async fn resolve_innertube_audio(video_id: &str) -> Option<String> {
-    let client = http_client(10).ok()?;
-
-    // Try ANDROID_VR first (often returns direct adaptiveFormats URLs without signature cipher), then IOS
-    let clients = [
-        json!({
-            "clientName": "ANDROID_VR",
-            "clientVersion": "1.60.19",
-            "androidSdkVersion": 32,
-            "osName": "Android",
-            "osVersion": "12",
-            "hl": "id",
-            "gl": "ID"
-        }),
-        json!({
-            "clientName": "IOS",
-            "clientVersion": "19.29.1",
-            "deviceModel": "iPhone16,2",
-            "osName": "iPhone",
-            "osVersion": "17.5.1.21F90",
-            "hl": "id",
-            "gl": "ID"
-        }),
+async fn resolve_innertube_parallel(video_id: &str) -> Option<String> {
+    let configs = vec![
+        (
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            json!({
+                "clientName": "ANDROID_VR",
+                "clientVersion": "1.60.19",
+                "androidSdkVersion": 32,
+                "osName": "Android",
+                "osVersion": "12",
+                "hl": "id",
+                "gl": "ID"
+            }),
+            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        ),
+        (
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            json!({
+                "clientName": "IOS",
+                "clientVersion": "19.45.4",
+                "deviceModel": "iPhone16,2",
+                "osName": "iPhone",
+                "osVersion": "18.1.0.22B83",
+                "hl": "id",
+                "gl": "ID"
+            }),
+            "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)",
+        ),
+        (
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            json!({
+                "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                "clientVersion": "2.0",
+                "hl": "id",
+                "gl": "ID"
+            }),
+            MOBILE_UA,
+        ),
     ];
 
-    for client_ctx in clients {
-        let body = json!({
-            "context": { "client": client_ctx },
-            "videoId": video_id,
-            "contentCheckOk": true,
-            "racyCheckOk": true
-        });
-        let resp = match client
-            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-            .json(&body)
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => r,
-            _ => continue,
-        };
-        let data: Value = match resp.json().await {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if let Some(url) = pick_best_audio_format(&data) {
+    let mut handles = Vec::new();
+    for (endpoint, client_ctx, ua) in configs {
+        let id = video_id.to_string();
+        let client = SHARED_CLIENT.clone();
+        handles.push(tokio::spawn(async move {
+            let body = json!({
+                "context": {
+                    "client": client_ctx,
+                    "thirdParty": {
+                        "embedUrl": "https://www.youtube.com/"
+                    }
+                },
+                "videoId": id,
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            });
+            let resp = client
+                .post(endpoint)
+                .header("User-Agent", ua)
+                .json(&body)
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let data: Value = resp.json().await.ok()?;
+            pick_best_audio_format(&data)
+        }));
+    }
+
+    for h in handles {
+        if let Ok(Some(url)) = h.await {
             return Some(url);
         }
     }
@@ -357,35 +418,87 @@ async fn resolve_innertube_audio(video_id: &str) -> Option<String> {
 }
 
 fn pick_best_audio_format(player_json: &Value) -> Option<String> {
-    let formats = player_json
-        .pointer("/streamingData/adaptiveFormats")
-        .and_then(|v| v.as_array())?;
-
     let mut best_score = 0u64;
     let mut best_url: Option<String> = None;
 
-    for f in formats {
-        let mime = f.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
-        if !mime.starts_with("audio/") {
-            continue;
-        }
-        let url = match f.get("url").and_then(|v| v.as_str()) {
-            Some(u) if !u.is_empty() => u,
-            _ => continue,
+    for pointer in ["/streamingData/adaptiveFormats", "/streamingData/formats"] {
+        let formats = match player_json.pointer(pointer).and_then(|v| v.as_array()) {
+            Some(a) => a,
+            None => continue,
         };
-        let bitrate = f.get("bitrate").and_then(|v| v.as_u64()).unwrap_or(0);
-        let opus_bonus = if mime.contains("opus") || mime.contains("webm") {
-            50_000
-        } else {
-            0
-        };
-        let score = bitrate + opus_bonus;
-        if score > best_score {
-            best_score = score;
-            best_url = Some(url.to_string());
+        for f in formats {
+            let mime = f.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+            if pointer.contains("adaptive") && !mime.starts_with("audio/") {
+                continue;
+            }
+            let url = match f.get("url").and_then(|v| v.as_str()) {
+                Some(u) if !u.is_empty() => u,
+                _ => continue,
+            };
+            let bitrate = f.get("bitrate").and_then(|v| v.as_u64()).unwrap_or(0);
+            let bonus = if mime.contains("audio/mp4") || mime.contains("m4a") {
+                80_000
+            } else if mime.contains("opus") || mime.contains("webm") {
+                60_000
+            } else {
+                0
+            };
+            let score = bitrate + bonus;
+            if score > best_score {
+                best_score = score;
+                best_url = Some(url.to_string());
+            }
         }
     }
     best_url
+}
+
+// ---------------- INVIDIOUS FALLBACK ----------------
+
+async fn resolve_invidious_fallback(video_id: &str) -> Option<String> {
+    let mut handles = Vec::new();
+    for base in DEFAULT_INVIDIOUS_INSTANCES {
+        let id = video_id.to_string();
+        let url = format!("{}/api/v1/videos/{}", base, id);
+        let client = SHARED_CLIENT.clone();
+        handles.push(tokio::spawn(async move {
+            let resp = client.get(&url).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let data: Value = resp.json().await.ok()?;
+            let arr = data.get("adaptiveFormats")?.as_array()?;
+            let mut best_url: Option<String> = None;
+            let mut best_br = 0u64;
+            for f in arr {
+                let t = f.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if !t.starts_with("audio/") {
+                    continue;
+                }
+                let u = match f.get("url").and_then(|v| v.as_str()) {
+                    Some(s) if !s.is_empty() => s,
+                    _ => continue,
+                };
+                let br = f
+                    .get("bitrate")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| f.get("bitrate").and_then(|v| v.as_u64()))
+                    .unwrap_or(0);
+                if br >= best_br {
+                    best_br = br;
+                    best_url = Some(u.to_string());
+                }
+            }
+            best_url
+        }));
+    }
+    for h in handles {
+        if let Ok(Some(u)) = h.await {
+            return Some(u);
+        }
+    }
+    None
 }
 
 // ---------------- PIPED FALLBACK ----------------
@@ -406,7 +519,7 @@ fn instance_candidates(preferred: &str) -> Vec<String> {
 }
 
 async fn search_piped_with_fallback(query: &str, preferred_base: &str) -> Vec<OnlineTrack> {
-    for base in instance_candidates(preferred_base) {
+    for base in instance_candidates(preferred_base).into_iter().take(2) {
         let items = search_piped(query, &base).await;
         if !items.is_empty() {
             return items;
@@ -416,13 +529,8 @@ async fn search_piped_with_fallback(query: &str, preferred_base: &str) -> Vec<On
 }
 
 async fn search_piped(query: &str, api_base: &str) -> Vec<OnlineTrack> {
-    let client = match http_client(8) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-
     let endpoint = format!("{}/search", api_base);
-    let resp = match client
+    let resp = match SHARED_CLIENT
         .get(&endpoint)
         .query(&[("q", query), ("filter", "music_songs")])
         .send()
@@ -463,18 +571,24 @@ async fn search_piped(query: &str, api_base: &str) -> Vec<OnlineTrack> {
 }
 
 async fn resolve_piped_audio_with_fallback(video_id: &str, preferred_base: &str) -> Option<String> {
-    for base in instance_candidates(preferred_base) {
-        if let Some(url) = resolve_piped_audio_url(video_id, &base).await {
-            return Some(url);
+    let mut handles = Vec::new();
+    for base in instance_candidates(preferred_base).into_iter().take(3) {
+        let id = video_id.to_string();
+        handles.push(tokio::spawn(async move {
+            resolve_piped_audio_url(&id, &base).await
+        }));
+    }
+    for h in handles {
+        if let Ok(Some(u)) = h.await {
+            return Some(u);
         }
     }
     None
 }
 
 async fn resolve_piped_audio_url(video_id: &str, api_base: &str) -> Option<String> {
-    let client = http_client(8).ok()?;
     let endpoint = format!("{}/streams/{}", api_base, video_id);
-    let resp = client.get(&endpoint).send().await.ok()?;
+    let resp = SHARED_CLIENT.get(&endpoint).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -485,17 +599,17 @@ async fn resolve_piped_audio_url(video_id: &str, api_base: &str) -> Option<Strin
         .into_iter()
         .filter(|s| s.url.as_ref().map(|u| !u.is_empty()).unwrap_or(false))
         .max_by_key(|s| {
-            let opus_bonus = if s
+            let bonus = if s
                 .mime_type
                 .as_deref()
-                .map(|m| m.contains("webm") || m.contains("opus"))
+                .map(|m| m.contains("mp4") || m.contains("m4a"))
                 .unwrap_or(false)
             {
-                50_000
+                80_000
             } else {
                 0
             };
-            s.bitrate.unwrap_or(0) + opus_bonus
+            s.bitrate.unwrap_or(0) + bonus
         })
         .and_then(|s| s.url)
 }
@@ -503,17 +617,6 @@ async fn resolve_piped_audio_url(video_id: &str, api_base: &str) -> Option<Strin
 // ---------------- LRCLIB SYNCED LYRICS ----------------
 
 pub async fn fetch_lrclib_lyrics(title: &str, artist: &str) -> LyricsResult {
-    let client = match http_client(8) {
-        Ok(c) => c,
-        Err(_) => {
-            return LyricsResult {
-                ok: false,
-                synced: false,
-                lines: Vec::new(),
-            }
-        }
-    };
-
     let clean_t = title.trim();
     let clean_a = artist.trim();
     if clean_t.is_empty() {
@@ -530,7 +633,7 @@ pub async fn fetch_lrclib_lyrics(title: &str, artist: &str) -> LyricsResult {
         format!("{} {}", clean_a, clean_t)
     };
 
-    let resp = match client
+    let resp = match SHARED_CLIENT
         .get("https://lrclib.net/api/search")
         .query(&[("q", query.as_str())])
         .send()
@@ -626,19 +729,7 @@ fn parse_lrc(raw: &str) -> Vec<LyricLine> {
 // ---------------- OFFLINE DOWNLOADER ----------------
 
 pub async fn download_to_file(url: &str, dest_path: &str) -> DownloadResult {
-    let client = match http_client(30) {
-        Ok(c) => c,
-        Err(e) => {
-            return DownloadResult {
-                ok: false,
-                path: String::new(),
-                bytes: 0,
-                error: Some(e.to_string()),
-            }
-        }
-    };
-
-    let resp = match client.get(url).send().await {
+    let resp = match SHARED_CLIENT.get(url).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             return DownloadResult {
