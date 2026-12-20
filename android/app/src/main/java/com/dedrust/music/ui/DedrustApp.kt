@@ -148,7 +148,6 @@ fun DedrustApp(vm: MusicViewModel, onRequestAudioPermission: () -> Unit) {
                         onAddStream = { showStreamDialog = true },
                         onOpenEq = { showEqDialog = true },
                         onOpenSleep = { showSleepDialog = true },
-                    onOpenQueue = { showQueueDialog = true },
                         onOpenSettings = { showSettingsDialog = true },
                         onPlay = { track, list -> vm.playFromList(track, list) },
                         onMenu = { track -> menuTrack = track; menuTrackPlaylistId = null },
