@@ -37,6 +37,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.dedrust.music.LyricsData
@@ -57,6 +61,8 @@ fun DedrustApp(vm: MusicViewModel, onRequestAudioPermission: () -> Unit) {
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showEqDialog by remember { mutableStateOf(false) }
     var showSleepDialog by remember { mutableStateOf(false) }
+    var showQueueDialog by remember { mutableStateOf(false) }
+    val ctx = LocalContext.current
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
     var renameTargetPlaylist by remember { mutableStateOf<PlaylistItem?>(null) }
     var openedPlaylistId by remember { mutableStateOf<String?>(null) }
@@ -142,6 +148,7 @@ fun DedrustApp(vm: MusicViewModel, onRequestAudioPermission: () -> Unit) {
                         onAddStream = { showStreamDialog = true },
                         onOpenEq = { showEqDialog = true },
                         onOpenSleep = { showSleepDialog = true },
+                    onOpenQueue = { showQueueDialog = true },
                         onOpenSettings = { showSettingsDialog = true },
                         onPlay = { track, list -> vm.playFromList(track, list) },
                         onMenu = { track -> menuTrack = track; menuTrackPlaylistId = null },
@@ -229,6 +236,7 @@ fun DedrustApp(vm: MusicViewModel, onRequestAudioPermission: () -> Unit) {
                     onDownload = { vm.downloadTrack(current) },
                     onOpenEq = { showEqDialog = true },
                     onOpenSleep = { showSleepDialog = true },
+                    onOpenQueue = { showQueueDialog = true },
                     onToggle = { vm.togglePlayPause() },
                     onNext = { vm.playNext() },
                     onPrev = { vm.playPrevious() },
@@ -377,6 +385,21 @@ fun DedrustApp(vm: MusicViewModel, onRequestAudioPermission: () -> Unit) {
         )
     }
 
+    if (showQueueDialog) {
+        QueueManagerDialog(
+            accent = accent,
+            queue = state.queue,
+            currentIndex = state.currentIndex,
+            autoplayRadio = state.autoplayRadio,
+            onToggleAutoplay = { vm.setAutoplayRadio(it) },
+            onJump = { vm.jumpToQueueIndex(it) },
+            onMoveUp = { idx -> if (idx > 0) vm.moveQueueItem(idx, idx - 1) },
+            onMoveDown = { idx -> if (idx < state.queue.lastIndex) vm.moveQueueItem(idx, idx + 1) },
+            onRemove = { vm.removeQueueItem(it) },
+            onDismiss = { showQueueDialog = false }
+        )
+    }
+
     if (showSettingsDialog) {
         SettingsDialog(
             accent = accent,
@@ -384,7 +407,19 @@ fun DedrustApp(vm: MusicViewModel, onRequestAudioPermission: () -> Unit) {
             blockedCsv = state.blockedArtistsCsv,
             audioQuality = state.audioQuality,
             accentHex = state.accentHex,
+            autoplayRadio = state.autoplayRadio,
+            islandEnabled = state.islandEnabled,
             engineInfo = state.engineInfo,
+            onToggleAutoplay = { vm.setAutoplayRadio(it) },
+            onToggleIsland = { want ->
+                val ok = vm.setIslandEnabled(want)
+                if (!ok) {
+                    val i = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${ctx.packageName}"))
+                    ctx.startActivity(i)
+                }
+            },
+            onExportBackup = { vm.exportBackup() },
+            onImportBackup = { vm.importBackup() },
             onDismiss = { showSettingsDialog = false },
             onSave = { api, blk, q, hex ->
                 vm.updateSettings(api, blk, q, hex)
@@ -1000,6 +1035,7 @@ private fun NowPlayingScreen(
     onDownload: () -> Unit,
     onOpenEq: () -> Unit,
     onOpenSleep: () -> Unit,
+    onOpenQueue: () -> Unit,
     onToggle: () -> Unit,
     onNext: () -> Unit,
     onPrev: () -> Unit,
@@ -1115,6 +1151,11 @@ private fun NowPlayingScreen(
                 Icon(Icons.Outlined.Bedtime, contentDescription = null, tint = if (sleepRemainingSec > 0) accent else TextMuted, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(4.dp))
                 Text(if (sleepRemainingSec > 0) formatSec(sleepRemainingSec) else "Timer", color = if (sleepRemainingSec > 0) accent else TextMuted, fontSize = 12.sp)
+            }
+            TextButton(onClick = onOpenQueue) {
+                Icon(Icons.Outlined.QueueMusic, contentDescription = null, tint = TextMuted, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Antrean", color = TextMuted, fontSize = 12.sp)
             }
             if (track.source != "LOCAL") {
                 TextButton(onClick = onDownload) {
@@ -1320,13 +1361,78 @@ private fun AddStreamDialog(accent: Color, onDismiss: () -> Unit, onAdd: (String
 }
 
 @Composable
+private fun QueueManagerDialog(
+    accent: Color,
+    queue: List<TrackItem>,
+    currentIndex: Int,
+    autoplayRadio: Boolean,
+    onToggleAutoplay: (Boolean) -> Unit,
+    onJump: (Int) -> Unit,
+    onMoveUp: (Int) -> Unit,
+    onMoveDown: (Int) -> Unit,
+    onRemove: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceDark,
+        title = {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Antrean (${queue.size})", color = TextPrimary, fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Radio", color = TextMuted, fontSize = 11.sp)
+                    Spacer(Modifier.width(4.dp))
+                    Switch(checked = autoplayRadio, onCheckedChange = onToggleAutoplay)
+                }
+            }
+        },
+        text = {
+            if (queue.isEmpty()) {
+                Text("Antrean kosong.", color = TextMuted)
+            } else {
+                LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                    itemsIndexed(queue) { idx, t ->
+                        val active = idx == currentIndex
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable { onJump(idx) }.padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(t.title, color = if (active) accent else TextPrimary, fontSize = 13.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(t.artist, color = TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            IconButton(onClick = { onMoveUp(idx) }, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "Naik", tint = TextMuted)
+                            }
+                            IconButton(onClick = { onMoveDown(idx) }, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Turun", tint = TextMuted)
+                            }
+                            IconButton(onClick = { onRemove(idx) }, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.Filled.Close, contentDescription = "Hapus", tint = TextMuted)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Tutup", color = accent) } }
+    )
+}
+
+@Composable
 private fun SettingsDialog(
     accent: Color,
     apiBase: String,
     blockedCsv: String,
     audioQuality: String,
     accentHex: String,
+    autoplayRadio: Boolean,
+    islandEnabled: Boolean,
     engineInfo: String,
+    onToggleAutoplay: (Boolean) -> Unit,
+    onToggleIsland: (Boolean) -> Unit,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
     onDismiss: () -> Unit,
     onSave: (String, String, String, String) -> Unit
 ) {
@@ -1340,15 +1446,31 @@ private fun SettingsDialog(
         containerColor = SurfaceDark,
         title = { Text("Pengaturan DedRust", color = TextPrimary, fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(engineInfo, color = accent, fontSize = 12.sp)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.heightIn(max = 420.dp)) {
+                Text(engineInfo, color = accent, fontSize = 11.sp)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Dynamic Island Overlay", color = TextPrimary, fontSize = 13.sp)
+                    Switch(checked = islandEnabled, onCheckedChange = onToggleIsland)
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Autoplay Radio", color = TextPrimary, fontSize = 13.sp)
+                    Switch(checked = autoplayRadio, onCheckedChange = onToggleAutoplay)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(onClick = onExportBackup, modifier = Modifier.weight(1f)) {
+                        Text("Backup", fontSize = 11.sp, color = accent)
+                    }
+                    OutlinedButton(onClick = onImportBackup, modifier = Modifier.weight(1f)) {
+                        Text("Restore", fontSize = 11.sp, color = TextPrimary)
+                    }
+                }
                 Text("Warna Tema OLED", color = TextMuted, fontSize = 12.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     AccentOptions.forEach { opt ->
                         val sel = pickedHex.equals(opt.hex, true)
                         Box(
                             modifier = Modifier
-                                .size(30.dp)
+                                .size(28.dp)
                                 .clip(CircleShape)
                                 .background(opt.color)
                                 .border(if (sel) 2.5.dp else 0.dp, Color.White, CircleShape)
@@ -1361,7 +1483,7 @@ private fun SettingsDialog(
                     listOf("HIGH", "MEDIUM", "LOW").forEach { q ->
                         val sel = quality == q
                         Box(
-                            modifier = Modifier.clip(RoundedCornerShape(50)).background(if (sel) accent else CardElevated).clickable { quality = q }.padding(horizontal = 12.dp, vertical = 6.dp)
+                            modifier = Modifier.clip(RoundedCornerShape(50)).background(if (sel) accent else CardElevated).clickable { quality = q }.padding(horizontal = 12.dp, vertical = 5.dp)
                         ) {
                             Text(q, color = if (sel) OledBlack else TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }

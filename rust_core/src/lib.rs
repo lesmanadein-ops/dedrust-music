@@ -32,7 +32,7 @@ pub extern "system" fn Java_com_dedrust_music_RustBridge_engineVersion(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    to_jstring(&env, "DedRust Core v0.5 • Rust + InnerTube + LRCLIB")
+    to_jstring(&env, "DedRust Core v0.6 • Rust + InnerTube + LRCLIB")
 }
 
 #[no_mangle]

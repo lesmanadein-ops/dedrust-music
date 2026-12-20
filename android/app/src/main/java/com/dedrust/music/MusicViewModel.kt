@@ -3,6 +3,8 @@ package com.dedrust.music
 import android.app.Application
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.provider.Settings
 import android.net.Uri
 import android.os.Environment
 import androidx.lifecycle.AndroidViewModel
@@ -58,6 +60,8 @@ data class PlayerUiState(
     val bassStrength: Int = 0,
     val accentHex: String = "#1DB954",
     val audioQuality: String = "HIGH",
+    val autoplayRadio: Boolean = true,
+    val islandEnabled: Boolean = false,
     val isLoading: Boolean = false,
     val statusMessage: String? = null,
     val apiBase: String = "https://pipedapi.kavin.rocks",
@@ -89,6 +93,8 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
         val savedBlock = prefs.getString("blocked_artists", "for Revenge") ?: "for Revenge"
         val savedAccent = prefs.getString("accent_hex", "#1DB954") ?: "#1DB954"
         val savedQuality = prefs.getString("audio_quality", "HIGH") ?: "HIGH"
+        val savedAutoplay = prefs.getBoolean("autoplay_radio", true)
+        val savedIsland = prefs.getBoolean("island_enabled", false)
         val eqOn = prefs.getBoolean("eq_enabled", false)
         val eqPreset = prefs.getInt("eq_preset", 0)
         val bass = prefs.getInt("bass_strength", 0)
@@ -106,6 +112,8 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
             blockedArtistsCsv = savedBlock,
             accentHex = savedAccent,
             audioQuality = savedQuality,
+            autoplayRadio = savedAutoplay,
+            islandEnabled = savedIsland,
             eqEnabled = eqOn,
             eqPreset = eqPreset,
             bassStrength = bass,
@@ -116,6 +124,8 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
             playlists = savedPlaylists
         )
 
+        IslandStateBridge.onTogglePlay = { togglePlayPause() }
+        IslandStateBridge.onNext = { playNext() }
         connectController()
         startProgressLoop()
         scanDefaultMusicFolder()
@@ -198,6 +208,7 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
             mc.addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     _state.value = _state.value.copy(isPlaying = isPlaying)
+                    _state.value.currentTrack?.let { IslandStateBridge.refresh(it.title, isPlaying, _state.value.accentHex) }
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
@@ -534,6 +545,7 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
             }
             val playingTrack = track.copy(uri = targetUri)
             recordHistory(playingTrack)
+            IslandStateBridge.refresh(playingTrack.title, true, _state.value.accentHex)
             _state.value = _state.value.copy(
                 currentTrack = playingTrack,
                 lyrics = null,
@@ -558,6 +570,10 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
     fun playNext() {
         val st = _state.value
         if (st.queue.isEmpty()) return
+        if (!st.isShuffle && st.autoplayRadio && st.currentIndex >= st.queue.lastIndex) {
+            triggerAutoplayRadio()
+            return
+        }
         val nextIdx = if (st.isShuffle && st.queue.size > 1) {
             st.queue.indices.filter { it != st.currentIndex }.random()
         } else {
@@ -594,6 +610,189 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
     fun seekTo(ms: Long) {
         controller?.seekTo(ms)
         _state.value = _state.value.copy(positionMs = ms)
+    }
+
+
+    // ---- Queue Manager ----
+    fun moveQueueItem(fromIdx: Int, toIdx: Int) {
+        val st = _state.value
+        if (fromIdx !in st.queue.indices || toIdx !in st.queue.indices || fromIdx == toIdx) return
+        val mutable = st.queue.toMutableList()
+        val moved = mutable.removeAt(fromIdx)
+        mutable.add(toIdx, moved)
+        val curId = st.currentTrack?.id
+        val newCurIdx = mutable.indexOfFirst { it.id == curId }.coerceAtLeast(0)
+        _state.value = st.copy(queue = mutable, currentIndex = newCurIdx)
+    }
+
+    fun removeQueueItem(index: Int) {
+        val st = _state.value
+        if (index !in st.queue.indices) return
+        val mutable = st.queue.toMutableList()
+        mutable.removeAt(index)
+        val curId = st.currentTrack?.id
+        val newCurIdx = if (mutable.isEmpty()) -1 else mutable.indexOfFirst { it.id == curId }.coerceAtLeast(0)
+        _state.value = st.copy(queue = mutable, currentIndex = newCurIdx)
+    }
+
+    fun jumpToQueueIndex(index: Int) {
+        val st = _state.value
+        if (index !in st.queue.indices) return
+        _state.value = st.copy(currentIndex = index)
+        playTrack(st.queue[index])
+    }
+
+    // ---- Autoplay Radio ----
+    fun setAutoplayRadio(enabled: Boolean) {
+        prefs.edit().putBoolean("autoplay_radio", enabled).apply()
+        _state.value = _state.value.copy(
+            autoplayRadio = enabled,
+            statusMessage = if (enabled) "Autoplay Radio aktif" else "Autoplay Radio dimatikan"
+        )
+    }
+
+    private fun triggerAutoplayRadio() {
+        val current = _state.value.currentTrack ?: return
+        viewModelScope.launch {
+            _state.value = _state.value.copy(statusMessage = "Autoplay Radio mencari lagu serupa...")
+            val query = "${current.artist} ${current.title} song"
+            val base = _state.value.apiBase
+            val block = _state.value.blockedArtistsCsv
+            val existing = _state.value.queue.map { it.id }.toSet()
+            val found = withContext(Dispatchers.IO) {
+                runCatching {
+                    RustBridge.searchOnline(query, base)
+                        .filterNot { it.id in existing || RustBridge.isBlocked(it.artist, it.title, block) }
+                }.getOrDefault(emptyList())
+            }
+            if (found.isNotEmpty()) {
+                val updatedQueue = _state.value.queue + found.take(10)
+                val nextIdx = _state.value.queue.size
+                _state.value = _state.value.copy(queue = updatedQueue, currentIndex = nextIdx, statusMessage = null)
+                playTrack(updatedQueue[nextIdx])
+            } else {
+                _state.value = _state.value.copy(statusMessage = "Akhir antrean")
+            }
+        }
+    }
+
+    // ---- Dynamic Island Overlay ----
+    fun setIslandEnabled(enabled: Boolean): Boolean {
+        val app = getApplication<Application>()
+        if (enabled && !Settings.canDrawOverlays(app)) {
+            _state.value = _state.value.copy(statusMessage = "Izinkan tampil di atas aplikasi lain untuk Dynamic Island")
+            return false
+        }
+        prefs.edit().putBoolean("island_enabled", enabled).apply()
+        _state.value = _state.value.copy(islandEnabled = enabled)
+        val intent = Intent(app, DynamicIslandService::class.java)
+        if (enabled) {
+            app.startService(intent)
+        } else {
+            app.stopService(intent)
+        }
+        return true
+    }
+
+    // ---- Backup & Restore JSON ----
+    fun exportBackup() {
+        viewModelScope.launch {
+            val st = _state.value
+            val root = JSONObject().apply {
+                put("version", 1)
+                put("apiBase", st.apiBase)
+                put("blockedArtistsCsv", st.blockedArtistsCsv)
+                put("accentHex", st.accentHex)
+                put("audioQuality", st.audioQuality)
+                put("autoplayRadio", st.autoplayRadio)
+                put("favorites", JSONArray().apply { st.favoriteTracks.forEach { put(trackToJson(it)) } })
+                put("streams", JSONArray().apply { st.streamTracks.forEach { put(trackToJson(it)) } })
+                put("history", JSONArray().apply { st.historyTracks.forEach { put(trackToJson(it)) } })
+                put("playlists", JSONArray().apply {
+                    st.playlists.forEach { pl ->
+                        put(JSONObject().apply {
+                            put("id", pl.id)
+                            put("name", pl.name)
+                            put("tracks", JSONArray().apply { pl.tracks.forEach { put(trackToJson(it)) } })
+                        })
+                    }
+                })
+            }
+            val dest = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "dedrust-backup.json")
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { dest.writeText(root.toString(2)) }.isSuccess
+            }
+            _state.value = _state.value.copy(
+                statusMessage = if (ok) "Backup disimpan: Download/dedrust-backup.json" else "Gagal menyimpan backup"
+            )
+        }
+    }
+
+    fun importBackup() {
+        viewModelScope.launch {
+            val src = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "dedrust-backup.json")
+            if (!src.exists()) {
+                _state.value = _state.value.copy(statusMessage = "File Download/dedrust-backup.json tidak ditemukan")
+                return@launch
+            }
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    val root = JSONObject(src.readText())
+                    val favs = buildList {
+                        val a = root.optJSONArray("favorites") ?: JSONArray()
+                        for (i in 0 until a.length()) add(jsonToTrack(a.getJSONObject(i)))
+                    }
+                    val streams = buildList {
+                        val a = root.optJSONArray("streams") ?: JSONArray()
+                        for (i in 0 until a.length()) add(jsonToTrack(a.getJSONObject(i)))
+                    }
+                    val history = buildList {
+                        val a = root.optJSONArray("history") ?: JSONArray()
+                        for (i in 0 until a.length()) add(jsonToTrack(a.getJSONObject(i)))
+                    }
+                    val pls = buildList {
+                        val a = root.optJSONArray("playlists") ?: JSONArray()
+                        for (i in 0 until a.length()) {
+                            val o = a.getJSONObject(i)
+                            val tArr = o.optJSONArray("tracks") ?: JSONArray()
+                            val ts = buildList { for (j in 0 until tArr.length()) add(jsonToTrack(tArr.getJSONObject(j))) }
+                            add(PlaylistItem(o.optString("id"), o.optString("name"), ts))
+                        }
+                    }
+                    saveTrackList("favorites_json", favs)
+                    saveTrackList("streams_json", streams)
+                    saveTrackList("history_json", history)
+                    savePlaylists(pls)
+                    val api = root.optString("apiBase", _state.value.apiBase)
+                    val blk = root.optString("blockedArtistsCsv", _state.value.blockedArtistsCsv)
+                    val acc = root.optString("accentHex", _state.value.accentHex)
+                    val q = root.optString("audioQuality", _state.value.audioQuality)
+                    val ap = root.optBoolean("autoplayRadio", true)
+                    prefs.edit()
+                        .putString("api_base", api)
+                        .putString("blocked_artists", blk)
+                        .putString("accent_hex", acc)
+                        .putString("audio_quality", q)
+                        .putBoolean("autoplay_radio", ap)
+                        .apply()
+                    _state.value = _state.value.copy(
+                        favoriteTracks = favs,
+                        favoriteIds = favs.map { it.id }.toSet(),
+                        streamTracks = streams,
+                        historyTracks = history,
+                        playlists = pls,
+                        apiBase = api,
+                        blockedArtistsCsv = blk,
+                        accentHex = acc,
+                        audioQuality = q,
+                        autoplayRadio = ap
+                    )
+                }.isSuccess
+            }
+            _state.value = _state.value.copy(
+                statusMessage = if (ok) "Backup berhasil dipulihkan!" else "Gagal membaca file backup"
+            )
+        }
     }
 
     override fun onCleared() {
