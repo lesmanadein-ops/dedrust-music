@@ -82,7 +82,7 @@ fn probe_metadata(path: &Path, ext: &str) -> (String, String, u64) {
     let mut hint = Hint::new();
     hint.with_extension(ext);
 
-    let probed = match symphonia::default::get_probe().format(
+    let mut probed = match symphonia::default::get_probe().format(
         &hint,
         mss,
         &FormatOptions::default(),
