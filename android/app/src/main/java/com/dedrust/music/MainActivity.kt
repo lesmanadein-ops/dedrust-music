@@ -6,6 +6,8 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.dedrust.music.ui.DedRustTheme
 import com.dedrust.music.ui.DedrustApp
@@ -19,8 +21,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         requestMediaPermissions()
         setContent {
-            DedRustTheme {
-                val vm: MusicViewModel = viewModel()
+            val vm: MusicViewModel = viewModel()
+            val state by vm.state.collectAsState()
+            DedRustTheme(accentHex = state.accentHex) {
                 DedrustApp(
                     vm = vm,
                     onRequestAudioPermission = { requestMediaPermissions() }

@@ -9,11 +9,24 @@ val OledBlack = Color(0xFF000000)
 val SurfaceDark = Color(0xFF121212)
 val CardDark = Color(0xFF1E1E1E)
 val CardElevated = Color(0xFF282828)
-val AccentGreen = Color(0xFF1DB954)
-val AccentOrange = Color(0xFFE86C2C)
 val TextPrimary = Color(0xFFFFFFFF)
 val TextMuted = Color(0xFFA7A7A7)
 val DividerSubtle = Color(0xFF222222)
+
+data class AccentOption(val name: String, val hex: String, val color: Color)
+
+val AccentOptions = listOf(
+    AccentOption("Hijau", "#1DB954", Color(0xFF1DB954)),
+    AccentOption("Oranye", "#E86C2C", Color(0xFFE86C2C)),
+    AccentOption("Biru", "#2E9BFF", Color(0xFF2E9BFF)),
+    AccentOption("Pink", "#FF4F8B", Color(0xFFFF4F8B)),
+    AccentOption("Ungu", "#A855F7", Color(0xFFA855F7))
+)
+
+fun accentColorFromHex(hex: String): Color {
+    return AccentOptions.firstOrNull { it.hex.equals(hex, ignoreCase = true) }?.color
+        ?: AccentOptions.first().color
+}
 
 val ArtPalette = listOf(
     Color(0xFF1E3264) to Color(0xFF0D73EC),
@@ -26,21 +39,18 @@ val ArtPalette = listOf(
     Color(0xFF6B2D5C) to Color(0xFF331832)
 )
 
-private val DedRustColors = darkColorScheme(
-    primary = AccentGreen,
-    onPrimary = OledBlack,
-    background = OledBlack,
-    onBackground = TextPrimary,
-    surface = SurfaceDark,
-    onSurface = TextPrimary,
-    surfaceVariant = CardDark,
-    onSurfaceVariant = TextMuted
-)
-
 @Composable
-fun DedRustTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = DedRustColors,
-        content = content
+fun DedRustTheme(accentHex: String = "#1DB954", content: @Composable () -> Unit) {
+    val accent = accentColorFromHex(accentHex)
+    val colors = darkColorScheme(
+        primary = accent,
+        onPrimary = OledBlack,
+        background = OledBlack,
+        onBackground = TextPrimary,
+        surface = SurfaceDark,
+        onSurface = TextPrimary,
+        surfaceVariant = CardDark,
+        onSurfaceVariant = TextMuted
     )
+    MaterialTheme(colorScheme = colors, content = content)
 }

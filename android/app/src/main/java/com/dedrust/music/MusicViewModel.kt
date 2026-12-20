@@ -1,8 +1,8 @@
 package com.dedrust.music
 
 import android.app.Application
-import android.content.Context
 import android.content.ComponentName
+import android.content.Context
 import android.net.Uri
 import android.os.Environment
 import androidx.lifecycle.AndroidViewModel
@@ -14,6 +14,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.MoreExecutors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,13 +24,23 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.UUID
+
+data class PlaylistItem(
+    val id: String,
+    val name: String,
+    val tracks: List<TrackItem>
+)
 
 data class PlayerUiState(
     val engineInfo: String = "",
     val localTracks: List<TrackItem> = emptyList(),
     val streamTracks: List<TrackItem> = emptyList(),
+    val trendingTracks: List<TrackItem> = emptyList(),
+    val historyTracks: List<TrackItem> = emptyList(),
     val favoriteIds: Set<String> = emptySet(),
     val favoriteTracks: List<TrackItem> = emptyList(),
+    val playlists: List<PlaylistItem> = emptyList(),
     val onlineResults: List<TrackItem> = emptyList(),
     val queue: List<TrackItem> = emptyList(),
     val currentIndex: Int = -1,
@@ -41,6 +52,12 @@ data class PlayerUiState(
     val isRepeatOne: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
+    val sleepRemainingSec: Int = 0,
+    val eqEnabled: Boolean = false,
+    val eqPreset: Int = 0,
+    val bassStrength: Int = 0,
+    val accentHex: String = "#1DB954",
+    val audioQuality: String = "HIGH",
     val isLoading: Boolean = false,
     val statusMessage: String? = null,
     val apiBase: String = "https://pipedapi.kavin.rocks",
@@ -64,43 +81,72 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
 
     private var controller: MediaController? = null
+    private var sleepJob: Job? = null
 
     init {
-        val info = runCatching { RustBridge.engineVersion() }.getOrDefault("DedRust Core v0.3")
+        val info = runCatching { RustBridge.engineVersion() }.getOrDefault("DedRust Core v0.5")
         val savedApi = prefs.getString("api_base", "https://pipedapi.kavin.rocks") ?: "https://pipedapi.kavin.rocks"
         val savedBlock = prefs.getString("blocked_artists", "for Revenge") ?: "for Revenge"
+        val savedAccent = prefs.getString("accent_hex", "#1DB954") ?: "#1DB954"
+        val savedQuality = prefs.getString("audio_quality", "HIGH") ?: "HIGH"
+        val eqOn = prefs.getBoolean("eq_enabled", false)
+        val eqPreset = prefs.getInt("eq_preset", 0)
+        val bass = prefs.getInt("bass_strength", 0)
+
         val savedStreams = loadTrackList("streams_json")
         val savedFavs = loadTrackList("favorites_json")
+        val savedHistory = loadTrackList("history_json")
+        val savedPlaylists = loadPlaylists()
+
+        AudioFxManager.update(eqOn, eqPreset, bass)
 
         _state.value = _state.value.copy(
             engineInfo = info,
             apiBase = savedApi,
             blockedArtistsCsv = savedBlock,
+            accentHex = savedAccent,
+            audioQuality = savedQuality,
+            eqEnabled = eqOn,
+            eqPreset = eqPreset,
+            bassStrength = bass,
             streamTracks = savedStreams,
             favoriteTracks = savedFavs,
-            favoriteIds = savedFavs.map { it.id }.toSet()
+            favoriteIds = savedFavs.map { it.id }.toSet(),
+            historyTracks = savedHistory,
+            playlists = savedPlaylists
         )
+
         connectController()
         startProgressLoop()
         scanDefaultMusicFolder()
+        loadTrendingIndonesia()
     }
+
+    private fun trackToJson(t: TrackItem): JSONObject = JSONObject().apply {
+        put("id", t.id)
+        put("title", t.title)
+        put("artist", t.artist)
+        put("uri", t.uri)
+        put("thumbnail", t.thumbnail)
+        put("durationMs", t.durationMs)
+        put("source", t.source)
+        put("format", t.format)
+    }
+
+    private fun jsonToTrack(o: JSONObject): TrackItem = TrackItem(
+        id = o.optString("id"),
+        title = o.optString("title"),
+        artist = o.optString("artist"),
+        uri = o.optString("uri"),
+        thumbnail = o.optString("thumbnail"),
+        durationMs = o.optLong("durationMs", 0L),
+        source = o.optString("source", "LOCAL"),
+        format = o.optString("format", "")
+    )
 
     private fun saveTrackList(key: String, list: List<TrackItem>) {
         val arr = JSONArray()
-        list.forEach { t ->
-            arr.put(
-                JSONObject().apply {
-                    put("id", t.id)
-                    put("title", t.title)
-                    put("artist", t.artist)
-                    put("uri", t.uri)
-                    put("thumbnail", t.thumbnail)
-                    put("durationMs", t.durationMs)
-                    put("source", t.source)
-                    put("format", t.format)
-                }
-            )
-        }
+        list.forEach { arr.put(trackToJson(it)) }
         prefs.edit().putString(key, arr.toString()).apply()
     }
 
@@ -108,21 +154,36 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
         val raw = prefs.getString(key, null) ?: return emptyList()
         return runCatching {
             val arr = JSONArray(raw)
+            buildList { for (i in 0 until arr.length()) add(jsonToTrack(arr.getJSONObject(i))) }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun savePlaylists(list: List<PlaylistItem>) {
+        val arr = JSONArray()
+        list.forEach { pl ->
+            val tArr = JSONArray()
+            pl.tracks.forEach { tArr.put(trackToJson(it)) }
+            arr.put(JSONObject().apply {
+                put("id", pl.id)
+                put("name", pl.name)
+                put("tracks", tArr)
+            })
+        }
+        prefs.edit().putString("playlists_json", arr.toString()).apply()
+    }
+
+    private fun loadPlaylists(): List<PlaylistItem> {
+        val raw = prefs.getString("playlists_json", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
-                    add(
-                        TrackItem(
-                            id = o.optString("id"),
-                            title = o.optString("title"),
-                            artist = o.optString("artist"),
-                            uri = o.optString("uri"),
-                            thumbnail = o.optString("thumbnail"),
-                            durationMs = o.optLong("durationMs", 0L),
-                            source = o.optString("source", "LOCAL"),
-                            format = o.optString("format", "")
-                        )
-                    )
+                    val tArr = o.optJSONArray("tracks") ?: JSONArray()
+                    val tracks = buildList {
+                        for (j in 0 until tArr.length()) add(jsonToTrack(tArr.getJSONObject(j)))
+                    }
+                    add(PlaylistItem(o.optString("id"), o.optString("name"), tracks))
                 }
             }
         }.getOrDefault(emptyList())
@@ -171,6 +232,10 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun clearStatus() {
+        _state.value = _state.value.copy(statusMessage = null)
+    }
+
     fun scanDefaultMusicFolder() {
         viewModelScope.launch {
             _state.value = _state.value.copy(isLoading = true)
@@ -185,14 +250,70 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
                         .filterNot { RustBridge.isBlocked(it.artist, it.title, block) }
                 }.getOrDefault(emptyList())
             }
-            _state.value = _state.value.copy(
-                localTracks = tracks,
-                isLoading = false,
-                statusMessage = if (tracks.isEmpty()) "Ketuk Pindai untuk memuat lagu lokal" else null
-            )
+            _state.value = _state.value.copy(localTracks = tracks, isLoading = false)
         }
     }
 
+    fun loadTrendingIndonesia() {
+        viewModelScope.launch {
+            val base = _state.value.apiBase
+            val block = _state.value.blockedArtistsCsv
+            val items = withContext(Dispatchers.IO) {
+                runCatching {
+                    RustBridge.searchOnline("Top Hits Indonesia terbaru", base)
+                        .filterNot { RustBridge.isBlocked(it.artist, it.title, block) }
+                }.getOrDefault(emptyList())
+            }
+            if (items.isNotEmpty()) {
+                _state.value = _state.value.copy(trendingTracks = items)
+            }
+        }
+    }
+
+    // ---- Playlist CRUD ----
+    fun createPlaylist(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        val newPl = PlaylistItem(UUID.randomUUID().toString(), clean, emptyList())
+        val updated = listOf(newPl) + _state.value.playlists
+        savePlaylists(updated)
+        _state.value = _state.value.copy(playlists = updated, statusMessage = "Playlist \"$clean\" dibuat")
+    }
+
+    fun renamePlaylist(playlistId: String, newName: String) {
+        val clean = newName.trim()
+        if (clean.isEmpty()) return
+        val updated = _state.value.playlists.map { if (it.id == playlistId) it.copy(name = clean) else it }
+        savePlaylists(updated)
+        _state.value = _state.value.copy(playlists = updated, statusMessage = "Playlist diubah menjadi \"$clean\"")
+    }
+
+    fun deletePlaylist(playlistId: String) {
+        val updated = _state.value.playlists.filterNot { it.id == playlistId }
+        savePlaylists(updated)
+        _state.value = _state.value.copy(playlists = updated, statusMessage = "Playlist dihapus")
+    }
+
+    fun addTrackToPlaylist(playlistId: String, track: TrackItem) {
+        val updated = _state.value.playlists.map { pl ->
+            if (pl.id == playlistId) {
+                if (pl.tracks.any { it.id == track.id }) pl
+                else pl.copy(tracks = pl.tracks + track)
+            } else pl
+        }
+        savePlaylists(updated)
+        _state.value = _state.value.copy(playlists = updated, statusMessage = "Ditambahkan ke playlist")
+    }
+
+    fun removeTrackFromPlaylist(playlistId: String, trackId: String) {
+        val updated = _state.value.playlists.map { pl ->
+            if (pl.id == playlistId) pl.copy(tracks = pl.tracks.filterNot { it.id == trackId }) else pl
+        }
+        savePlaylists(updated)
+        _state.value = _state.value.copy(playlists = updated, statusMessage = "Dihapus dari playlist")
+    }
+
+    // ---- Favorites & Streams & Delete ----
     fun toggleFavorite(track: TrackItem) {
         val current = _state.value.favoriteTracks
         val exists = current.any { it.id == track.id }
@@ -221,28 +342,104 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
         )
         val updatedStreams = listOf(item) + _state.value.streamTracks.filterNot { it.id == item.id }
         saveTrackList("streams_json", updatedStreams)
-        _state.value = _state.value.copy(
-            streamTracks = updatedStreams,
-            statusMessage = null
-        )
+        _state.value = _state.value.copy(streamTracks = updatedStreams, statusMessage = "Stream ditambahkan")
         playFromList(item, updatedStreams)
     }
 
-    fun updateSettings(newApiBase: String, newBlockedCsv: String) {
+    fun deleteStream(streamId: String) {
+        val updated = _state.value.streamTracks.filterNot { it.id == streamId }
+        saveTrackList("streams_json", updated)
+        _state.value = _state.value.copy(streamTracks = updated, statusMessage = "Stream dihapus")
+    }
+
+    fun deleteLocalTrack(track: TrackItem) {
+        viewModelScope.launch {
+            val path = track.uri.removePrefix("file://")
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { File(path).delete() }.getOrDefault(false)
+            }
+            if (ok) {
+                _state.value = _state.value.copy(
+                    localTracks = _state.value.localTracks.filterNot { it.id == track.id },
+                    favoriteTracks = _state.value.favoriteTracks.filterNot { it.id == track.id },
+                    favoriteIds = _state.value.favoriteIds - track.id,
+                    statusMessage = "File lokal dihapus"
+                )
+                saveTrackList("favorites_json", _state.value.favoriteTracks)
+            } else {
+                _state.value = _state.value.copy(statusMessage = "Gagal menghapus file (izin penyimpanan)")
+            }
+        }
+    }
+
+    // ---- Equalizer & Sleep Timer & Settings ----
+    fun updateEqualizer(enabled: Boolean, preset: Int, bass: Int) {
+        prefs.edit()
+            .putBoolean("eq_enabled", enabled)
+            .putInt("eq_preset", preset)
+            .putInt("bass_strength", bass)
+            .apply()
+        AudioFxManager.update(enabled, preset, bass)
+        _state.value = _state.value.copy(eqEnabled = enabled, eqPreset = preset, bassStrength = bass)
+    }
+
+    fun setSleepTimer(minutes: Int) {
+        sleepJob?.cancel()
+        if (minutes <= 0) {
+            _state.value = _state.value.copy(sleepRemainingSec = 0, statusMessage = "Sleep timer dimatikan")
+            return
+        }
+        val totalSec = minutes * 60
+        _state.value = _state.value.copy(sleepRemainingSec = totalSec, statusMessage = "Sleep timer aktif: $minutes menit")
+        sleepJob = viewModelScope.launch {
+            var remain = totalSec
+            while (remain > 0) {
+                delay(1000)
+                remain--
+                _state.value = _state.value.copy(sleepRemainingSec = remain)
+            }
+            controller?.pause()
+            _state.value = _state.value.copy(statusMessage = "Sleep timer selesai — musik dijeda")
+        }
+    }
+
+    fun setAccentHex(hex: String) {
+        prefs.edit().putString("accent_hex", hex).apply()
+        _state.value = _state.value.copy(accentHex = hex)
+    }
+
+    fun updateSettings(newApiBase: String, newBlockedCsv: String, newQuality: String, newAccent: String) {
         val api = newApiBase.trim().ifBlank { "https://pipedapi.kavin.rocks" }
         val blk = newBlockedCsv.trim()
         prefs.edit()
             .putString("api_base", api)
             .putString("blocked_artists", blk)
+            .putString("audio_quality", newQuality)
+            .putString("accent_hex", newAccent)
             .apply()
         _state.value = _state.value.copy(
             apiBase = api,
             blockedArtistsCsv = blk,
+            audioQuality = newQuality,
+            accentHex = newAccent,
             statusMessage = "Pengaturan disimpan"
         )
         scanDefaultMusicFolder()
+        loadTrendingIndonesia()
     }
 
+    fun clearHistory() {
+        saveTrackList("history_json", emptyList())
+        _state.value = _state.value.copy(historyTracks = emptyList(), statusMessage = "Riwayat dibersihkan")
+    }
+
+    private fun recordHistory(track: TrackItem) {
+        val updated = (listOf(track) + _state.value.historyTracks.filterNot { it.id == track.id }).take(30)
+        saveTrackList("history_json", updated)
+        _state.value = _state.value.copy(historyTracks = updated)
+    }
+
+    // ---- Online Search & Download ----
     fun searchOnline(query: String) {
         val q = query.trim()
         if (q.isEmpty()) return
@@ -259,7 +456,7 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
             _state.value = _state.value.copy(
                 onlineResults = items,
                 isLoading = false,
-                statusMessage = if (items.isEmpty()) "Tidak ada hasil. Coba kata kunci lain atau cek instance API." else null
+                statusMessage = if (items.isEmpty()) "Tidak ada hasil. Coba kata kunci lain." else null
             )
         }
     }
@@ -293,6 +490,7 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---- Playback ----
     fun playFromList(track: TrackItem, list: List<TrackItem>) {
         val q = if (list.isNotEmpty()) list else listOf(track)
         val idx = q.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
@@ -335,6 +533,7 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
                 play()
             }
             val playingTrack = track.copy(uri = targetUri)
+            recordHistory(playingTrack)
             _state.value = _state.value.copy(
                 currentTrack = playingTrack,
                 lyrics = null,
@@ -389,9 +588,7 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun togglePlayPause() {
-        controller?.let {
-            if (it.isPlaying) it.pause() else it.play()
-        }
+        controller?.let { if (it.isPlaying) it.pause() else it.play() }
     }
 
     fun seekTo(ms: Long) {
@@ -400,6 +597,7 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        sleepJob?.cancel()
         controller?.release()
         controller = null
         super.onCleared()
