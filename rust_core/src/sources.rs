@@ -170,43 +170,66 @@ pub async fn resolve_audio_hybrid(video_id: &str, preferred_base: &str) -> Optio
         }
     }
 
-    // 1. Direct ANDROID_VR (verified OK on user network)
-    let vr_ua = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
-    let vr_body = json!({
-        "context": {
-            "client": {
-                "clientName": "ANDROID_VR",
-                "clientVersion": "1.60.19",
-                "androidSdkVersion": 32,
-                "osName": "Android",
-                "osVersion": "12",
-                "hl": "id",
-                "gl": "ID"
-            }
-        },
-        "videoId": id
-    });
-
-    if let Ok(resp) = SHARED_CLIENT
-        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-        .header("User-Agent", vr_ua)
-        .json(&vr_body)
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(data) = resp.json::<Value>().await {
-                if let Some(url) = pick_best_audio_format(&data) {
-                    if let Ok(mut cache) = STREAM_CACHE.lock() {
-                        cache.insert(id.to_string(), (url.clone(), Instant::now()));
+    // 1. Primary: IOS 20.10.4 (verified OK | audio=5 | url=True on user network)
+    let clients = [
+        (
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            json!({
+                "context": {
+                    "client": {
+                        "clientName": "IOS",
+                        "clientVersion": "20.10.4",
+                        "deviceModel": "iPhone16,2",
+                        "osName": "iPhone",
+                        "osVersion": "18.3.2.22D82",
+                        "hl": "id",
+                        "gl": "ID"
                     }
-                    return Some(url);
+                },
+                "videoId": id
+            }),
+        ),
+        (
+            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            json!({
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID_VR",
+                        "clientVersion": "1.60.19",
+                        "androidSdkVersion": 32,
+                        "osName": "Android",
+                        "osVersion": "12",
+                        "hl": "id",
+                        "gl": "ID"
+                    }
+                },
+                "videoId": id
+            }),
+        ),
+    ];
+
+    for (ua, body) in clients {
+        if let Ok(resp) = SHARED_CLIENT
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("User-Agent", ua)
+            .json(&body)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(data) = resp.json::<Value>().await {
+                    if let Some(url) = pick_best_audio_format(&data) {
+                        if let Ok(mut cache) = STREAM_CACHE.lock() {
+                            cache.insert(id.to_string(), (url.clone(), Instant::now()));
+                        }
+                        return Some(url);
+                    }
                 }
             }
         }
     }
 
-    // 2. Fallback Piped only if VR returned nothing
+    // 2. Fallback Piped only if both direct clients failed
     let fb = resolve_piped_audio_with_fallback(id, preferred_base).await;
     if let Some(ref url) = fb {
         if let Ok(mut cache) = STREAM_CACHE.lock() {
