@@ -32,7 +32,7 @@ pub extern "system" fn Java_com_dedrust_music_RustBridge_engineVersion(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    to_jstring(&env, "DedRust Core v0.1.0 (Rust + Symphonia + Rustls)")
+    to_jstring(&env, "DedRust Core v0.4 • Rust + InnerTube + LRCLIB")
 }
 
 #[no_mangle]
@@ -69,7 +69,7 @@ pub extern "system" fn Java_com_dedrust_music_RustBridge_searchOnlineTracks(
     let q = jstring_to_string(&mut env, query);
     let base = jstring_to_string(&mut env, api_base);
     let json = RUNTIME.block_on(async move {
-        let result = sources::search_piped(&q, &base).await;
+        let result = sources::search_online_hybrid(&q, &base).await;
         serde_json::to_string(&result).unwrap_or_else(|_| "[]".to_string())
     });
     to_jstring(&env, &json)
@@ -85,7 +85,59 @@ pub extern "system" fn Java_com_dedrust_music_RustBridge_resolveOnlineStreamUrl(
     let id = jstring_to_string(&mut env, video_id);
     let base = jstring_to_string(&mut env, api_base);
     let url = RUNTIME.block_on(async move {
-        sources::resolve_piped_audio_url(&id, &base).await.unwrap_or_default()
+        sources::resolve_audio_hybrid(&id, &base)
+            .await
+            .unwrap_or_default()
     });
     to_jstring(&env, &url)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_dedrust_music_RustBridge_fetchLyrics(
+    mut env: JNIEnv,
+    _class: JClass,
+    title: JString,
+    artist: JString,
+) -> jstring {
+    let t = jstring_to_string(&mut env, title);
+    let a = jstring_to_string(&mut env, artist);
+    let json = RUNTIME.block_on(async move {
+        let res = sources::fetch_lrclib_lyrics(&t, &a).await;
+        serde_json::to_string(&res).unwrap_or_else(|_| r#"{"ok":false,"lines":[]}"#.to_string())
+    });
+    to_jstring(&env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_dedrust_music_RustBridge_downloadAudioFile(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+    dest_path: JString,
+) -> jstring {
+    let u = jstring_to_string(&mut env, url);
+    let d = jstring_to_string(&mut env, dest_path);
+    let json = RUNTIME.block_on(async move {
+        let res = sources::download_to_file(&u, &d).await;
+        serde_json::to_string(&res).unwrap_or_else(|_| r#"{"ok":false,"error":"serialize"}"#.to_string())
+    });
+    to_jstring(&env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_dedrust_music_RustBridge_isBlockedArtist(
+    mut env: JNIEnv,
+    _class: JClass,
+    artist: JString,
+    title: JString,
+    blocklist_csv: JString,
+) -> jstring {
+    let a = jstring_to_string(&mut env, artist).to_lowercase();
+    let t = jstring_to_string(&mut env, title).to_lowercase();
+    let blocked = jstring_to_string(&mut env, blocklist_csv)
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .any(|b| a.contains(&b) || t.contains(&b));
+    to_jstring(&env, if blocked { "true" } else { "false" })
 }
