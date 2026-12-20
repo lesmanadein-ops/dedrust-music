@@ -206,6 +206,14 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
             val mc = runCatching { future.get() }.getOrNull() ?: return@addListener
             controller = mc
             mc.addListener(object : Player.Listener {
+                override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                    _state.value = _state.value.copy(
+                        isLoading = false,
+                        isPlaying = false,
+                        statusMessage = "Error audio: ${error.errorCodeName}"
+                    )
+                }
+
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     _state.value = _state.value.copy(isPlaying = isPlaying)
                     _state.value.currentTrack?.let { IslandStateBridge.refresh(it.title, isPlaying, _state.value.accentHex) }

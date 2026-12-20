@@ -385,10 +385,7 @@ async fn resolve_innertube_parallel(video_id: &str) -> Option<String> {
         handles.push(tokio::spawn(async move {
             let body = json!({
                 "context": {
-                    "client": client_ctx,
-                    "thirdParty": {
-                        "embedUrl": "https://www.youtube.com/"
-                    }
+                    "client": client_ctx
                 },
                 "videoId": id,
                 "contentCheckOk": true,
