@@ -126,7 +126,7 @@ class MusicViewModel(app: Application) : AndroidViewModel(app) {
     fun searchOnline(query: String) {
         if (query.isBlank()) return
         viewModelScope.launch {
-            _state.value = _state.value.copy(isLoading = true, statusMessage = "Mencari "$query"...")
+            _state.value = _state.value.copy(isLoading = true, statusMessage = "Mencari $query...")
             val base = _state.value.apiBase
             val items = withContext(Dispatchers.IO) {
                 runCatching { RustBridge.searchOnline(query, base) }.getOrDefault(emptyList())
