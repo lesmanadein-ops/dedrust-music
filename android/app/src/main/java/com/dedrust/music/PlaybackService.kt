@@ -5,8 +5,10 @@ import android.media.audiofx.Equalizer
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Player
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
@@ -97,10 +99,32 @@ class PlaybackService : MediaSessionService() {
             .setUserAgent("com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)")
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(8000)
-            .setReadTimeoutMs(12000)
+            .setReadTimeoutMs(15000)
+            .setDefaultRequestProperties(
+                mapOf(
+                    "Accept" to "*/*",
+                    "Connection" to "keep-alive"
+                )
+            )
 
-        val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
-        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+        val baseDataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
+
+        // Append bounded range query on googlevideo.com streams to avoid HTTP 403
+        val resolvingFactory = ResolvingDataSource.Factory(baseDataSourceFactory) { dataSpec: DataSpec ->
+            val uriStr = dataSpec.uri.toString()
+            if (uriStr.contains("googlevideo.com") && dataSpec.length == C.LENGTH_UNSET.toLong()) {
+                val start = dataSpec.position
+                val chunkEnd = start + (1024L * 1024L) - 1L
+                dataSpec.buildUpon()
+                    .setPosition(start)
+                    .setLength(chunkEnd - start + 1L)
+                    .build()
+            } else {
+                dataSpec
+            }
+        }
+
+        val mediaSourceFactory = DefaultMediaSourceFactory(resolvingFactory)
 
         val player = ExoPlayer.Builder(this)
             .setMediaSourceFactory(mediaSourceFactory)
