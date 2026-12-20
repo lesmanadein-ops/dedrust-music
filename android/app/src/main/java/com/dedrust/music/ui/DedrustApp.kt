@@ -127,6 +127,21 @@ fun DedrustApp(vm: MusicViewModel, onRequestAudioPermission: () -> Unit) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(2.dp), color = accent, trackColor = CardDark)
                 }
 
+                state.statusMessage?.let { msg ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(CardElevated)
+                            .clickable { vm.clearStatus() }
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(msg, color = TextPrimary, fontSize = 12.sp, maxLines = 2, modifier = Modifier.weight(1f))
+                        Text("✕", color = TextMuted, fontSize = 12.sp, modifier = Modifier.padding(start = 8.dp))
+                    }
+                }
+
                 when (selectedTab) {
                     0 -> HomeTab(
                         accent = accent,
